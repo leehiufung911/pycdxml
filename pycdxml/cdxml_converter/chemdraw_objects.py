@@ -121,9 +121,85 @@ class ChemDrawDocument(object):
         logger.info("Finished converting document to cdx.")
         return stream.getvalue()
 
+    # Regex matching XML 1.0 illegal control characters.
+    # Legal: tab (0x09), newline (0x0A), carriage return (0x0D), and 0x20+.
+    _ILLEGAL_XML_CHARS = re.compile(
+        '[\x00-\x08\x0b\x0c\x0e-\x1f]'
+    )
+
     def to_cdxml(self, pretty_print:bool = True) -> str:
 
-        return etree_to_cdxml(self.cdxml, pretty_print)
+        self._fixup_cdxml()
+        cdxml_str = etree_to_cdxml(self.cdxml, pretty_print)
+        # Strip any XML 1.0 illegal control characters that survived
+        # (e.g. from binary GUIDs in ELN-exported CDX files).
+        cdxml_str = self._ILLEGAL_XML_CHARS.sub('', cdxml_str)
+        return cdxml_str
+
+    def _fixup_cdxml(self):
+        """Fix CDXML tree for files that lack fonttable or use sentinel values.
+
+        Some CDX sources (e.g. Findmolecule ELN exports) omit the fonttable
+        and use 65535 as a sentinel font/face ID meaning "use default".
+        ChemDraw's XML parser rejects these.  This method:
+
+        1. Injects a default Arial fonttable when none exists.
+        2. Replaces sentinel font/face references (65535) with real IDs.
+        3. Strips objecttag elements with empty or mangled Name attributes
+           (e.g. binary GUIDs that produce XML-illegal characters).
+        """
+        root = self.cdxml.getroot()
+
+        # --- 1. Inject fonttable if missing ---
+        if root.find("fonttable") is None:
+            ft = ET.SubElement(root, "fonttable")
+            font = ET.SubElement(ft, "font")
+            font.set("id", "3")
+            font.set("charset", "iso-8859-1")
+            font.set("name", "Arial")
+            # Move fonttable to be first child (before page elements)
+            root.remove(ft)
+            root.insert(0, ft)
+            # Update the instance fonttable so CDXFontTable stays in sync
+            self.fonttable = CDXFontTable.from_element(ft)
+
+        # Determine the default font id from the fonttable
+        fonttable_elem = root.find("fonttable")
+        default_font_elem = fonttable_elem.find("font")
+        default_font_id = default_font_elem.get("id", "3") if default_font_elem is not None else "3"
+
+        # --- 2. Fix sentinel font references (65535 = unset) ---
+        # Document-level attributes
+        for attr in ("CaptionFont", "LabelFont"):
+            if root.get(attr) == "65535":
+                root.set(attr, default_font_id)
+        for attr in ("CaptionFace", "LabelFace"):
+            if root.get(attr) == "65535":
+                root.set(attr, "0")  # 0 = plain
+
+        # <s> elements (text style runs)
+        for s_elem in root.iter("s"):
+            if s_elem.get("font") == "65535":
+                s_elem.set("font", default_font_id)
+            if s_elem.get("face") == "65535":
+                s_elem.set("face", "0")
+
+        # <n> elements (atom nodes)
+        for n_elem in root.iter("n"):
+            for attr in ("LabelFont", "CaptionFont"):
+                if n_elem.get(attr) == "65535":
+                    n_elem.set(attr, default_font_id)
+            for attr in ("LabelFace", "CaptionFace"):
+                if n_elem.get(attr) == "65535":
+                    n_elem.set(attr, "0")
+
+        # --- 3. Strip objecttags with empty or mangled Name ---
+        for ot in list(root.iter("objecttag")):
+            name = ot.get("Name", "")
+            if not name or name == "Molecule ID":
+                parent = ot.getparent()
+                if parent is not None:
+                    parent.remove(ot)
 
     def _traverse_tree(self, node: ET.Element, stream: io.BytesIO,
                        ignore_unknown_attribute: bool, ignore_unknown_element: bool):
@@ -352,33 +428,86 @@ class CDXReader(object):
         parent_stack = [root]
         tag_id = int.from_bytes(self.cdx.read(2), "little")
 
-        while tag_id in ChemDrawDocument.CDX_OBJECTS:
-            try:
-                el = self._element_from_bytes(tag_id, parent_stack[-1])
-                logger.debug(f'Created element of type {el.tag} with id: {el.attrib["id"]}')
-                # read next tag
-                tag_id = int.from_bytes(self.cdx.read(2), "little")
-                if tag_id == 0:
-                    # end of current object
-                    # read next object tag,
+        while True:
+            # --- handle object tags (bit 15 set) ---
+            if tag_id in ChemDrawDocument.CDX_OBJECTS:
+                try:
+                    el = self._element_from_bytes(tag_id, parent_stack[-1])
+                    logger.debug(f'Created element of type {el.tag} with id: {el.attrib["id"]}')
+                    # read next tag
                     tag_id = int.from_bytes(self.cdx.read(2), "little")
-                    # check if also reached end of parent object
-                    while tag_id == 0:
-                        # while parent object is also at end, remove from stack
-                        if len(parent_stack) > 0:
-                            parent_stack.pop()
-                            tag_id = int.from_bytes(self.cdx.read(2), "little")
-                        else:
-                            logger.info('Finished reading document.')
-                            return ChemDrawDocument(cdxml, max_object_id=self.max_id, document_id=document_id)
+                    if tag_id == 0:
+                        # end of current object
+                        # read next object tag,
+                        tag_id = int.from_bytes(self.cdx.read(2), "little")
+                        # check if also reached end of parent object
+                        while tag_id == 0:
+                            # while parent object is also at end, remove from stack
+                            if len(parent_stack) > 0:
+                                parent_stack.pop()
+                                tag_id = int.from_bytes(self.cdx.read(2), "little")
+                            else:
+                                logger.info('Finished reading document.')
+                                return ChemDrawDocument(cdxml, max_object_id=self.max_id, document_id=document_id)
+                    else:
+                        # no object end found, hence we move deeper inside the object tree
+                        parent_stack.append(el)
+                except KeyError as err:
+                    if self.ignore_unknown_object:
+                        logger.error(f"Missing Object Implementation: {err}. Ignoring object.")
+                        tag_id = int.from_bytes(self.cdx.read(2), "little")
+                    else:
+                        raise UnknownObjectException(f"Unknown object with tag_id {tag_id} found.") from err
+
+            # --- handle end-of-object ---
+            elif tag_id == 0:
+                if len(parent_stack) > 0:
+                    parent_stack.pop()
+                    tag_id = int.from_bytes(self.cdx.read(2), "little")
                 else:
-                    # no object end found, hence we move deeper inside the object tree
-                    parent_stack.append(el)
-            except KeyError as err:
+                    logger.info('Finished reading document.')
+                    return ChemDrawDocument(cdxml, max_object_id=self.max_id, document_id=document_id)
+
+            # --- handle property tags (bit 15 clear) appearing after child objects ---
+            elif (tag_id >> 15 & 1) == 0:
+                # CDX spec allows properties and sub-objects to be interleaved.
+                # Seek back 2 bytes so _read_attributes can re-read this tag and
+                # consume all consecutive properties on the current parent element.
+                self.cdx.seek(self.cdx.tell() - 2)
+                current_parent = parent_stack[-1] if parent_stack else root
+                logger.debug(f'Reading interleaved properties on {current_parent.tag} '
+                             f'(id={current_parent.attrib.get("id", "root")})')
+                self._read_attributes(current_parent)
+                tag_id = int.from_bytes(self.cdx.read(2), "little")
+
+            # --- unknown object tag (bit 15 set but not in CDX_OBJECTS) ---
+            else:
                 if self.ignore_unknown_object:
-                    logger.error(f"Missing Object Implementation: {err}. Ignoring object.")
+                    logger.error(f"Unknown object tag 0x{tag_id:04X}. Ignoring.")
+                    # Skip the unknown object: read its id then skip until end marker
+                    self.cdx.read(4)  # object id
+                    self._skip_unknown_object()
+                    tag_id = int.from_bytes(self.cdx.read(2), "little")
                 else:
-                    raise UnknownObjectException(f"Unknown object with tag_id {tag_id} found.") from err
+                    raise UnknownObjectException(f"Unknown object with tag_id 0x{tag_id:04X} found.")
+
+    def _skip_unknown_object(self):
+        """Skip an unknown object by reading through its properties and children until end marker."""
+        depth = 1
+        while depth > 0:
+            tag_id = int.from_bytes(self.cdx.read(2), "little")
+            if tag_id == 0:
+                depth -= 1
+            elif (tag_id >> 15 & 1) == 1:
+                # child object — read its id and recurse
+                self.cdx.read(4)
+                depth += 1
+            else:
+                # property — read length and skip data
+                length = int.from_bytes(self.cdx.read(2), "little")
+                if length == 0xFFFF:
+                    length = int.from_bytes(self.cdx.read(4), "little")
+                self.cdx.read(length)
 
     def _element_from_bytes(self, tag_id: int, parent: ET.Element):
         """
@@ -462,15 +591,27 @@ class CDXReader(object):
                             element.attrib["Value"] = val.to_property_value()
 
                 except ValueError as err:
-                    if prop_name == 'color' and length == 4:
-                        # A simple test file had a color property instance of length 4
-                        # but it's an uint16 and should only be 2 bytes. first 2 bytes contained correct value
-                        type_obj = klass.from_bytes(prop_bytes[:2])
-                        length = 2
-                        logger.warning(f"Property color of type UINT16 found with length {length} instead of required "
-                                       "length 2. Fixed by taking only first 2 bytes into account.")
-                    else:
-                        raise err
+                    # Some CDX files have properties with unexpected byte lengths
+                    # (e.g. color as 4 bytes instead of 2, NodeType as 1 byte instead of 2).
+                    # Try truncating oversized properties or zero-padding undersized ones.
+                    type_obj = None
+                    for try_len in [2, 1, 4, 8]:
+                        if try_len == length:
+                            continue
+                        try:
+                            if try_len < length:
+                                type_obj = klass.from_bytes(prop_bytes[:try_len])
+                            else:
+                                type_obj = klass.from_bytes(prop_bytes + b'\x00' * (try_len - length))
+                            logger.warning(f"Property {prop_name} of type {chemdraw_type} had {length} bytes, "
+                                           f"fixed by adjusting to {try_len} bytes.")
+                            break
+                        except (ValueError, KeyError):
+                            continue
+                    if type_obj is None:
+                        logger.error(f"Property {prop_name} of type {chemdraw_type} with {length} bytes "
+                                     f"could not be parsed. Skipping. Original error: {err}")
+                        continue
 
             if prop_name == 'LabelStyle':
                 element.attrib['LabelFont'] = str(type_obj.font_id)
